@@ -178,6 +178,7 @@
           <button id="btn-ghost" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 transition">參考骨架：開</button>
           <button id="btn-axes" class="px-3 py-1.5 rounded-lg bg-sky-500/20 text-sky-300 border border-sky-500/50 font-medium transition">ABC 軸：開</button>
           <button id="btn-cam" class="px-3 py-1.5 rounded-lg bg-purple-500/20 text-purple-300 border border-purple-500/50 font-medium transition">鏡頭追蹤：開</button>
+          <button id="btn-pivot" class="px-3 py-1.5 rounded-lg bg-indigo-500/20 text-indigo-300 border border-indigo-500/50 font-medium transition">旋轉中心：鎖定目標</button>
         </div>
       </div>
     </div>
@@ -219,6 +220,7 @@
       showGhost: true,
       showAxes: true,
       autoCamera: true,
+      pivotOnTarget: true,  // true: 以當前鎖定面/籠為旋轉中心；false: 以整體結構中心旋轉
       playTimer: null
     };
 
@@ -599,6 +601,7 @@
             faceId: faceCounter,
             faceSize: ring.size,
             faceCompleted: idx === newKeys.length - 1,
+            faceCenter: ring.center,
             faceNormal: ring.normal,
             fishingCount,
             addCount: newKeys.length
@@ -616,6 +619,7 @@
         steps.push({
           key: ek, ...m,
           faceId: faceCounter, faceSize: 12, faceCompleted: true,
+          faceCenter: m.mid,
           faceNormal: [m.mid[0]/nl, m.mid[1]/nl, m.mid[2]/nl],
           fishingCount: 1, addCount: 1
         });
@@ -775,17 +779,20 @@
     // 自訂簡易 Orbit Camera State
     let camTheta = 0.6, camPhi = 1.15, camRadius = 32;
     let targetTheta = camTheta, targetPhi = camPhi;
+    const camTarget = new THREE.Vector3(0, 0, 0);
+    const desiredTarget = new THREE.Vector3(0, 0, 0);
     let isDragging = false, prevPtr = { x: 0, y: 0 };
 
     function updateCameraPos() {
       camTheta += (targetTheta - camTheta) * 0.15;
       camPhi += (targetPhi - camPhi) * 0.15;
+      camTarget.lerp(desiredTarget, 0.12);
       camera.position.set(
-        camRadius * Math.sin(camPhi) * Math.cos(camTheta),
-        camRadius * Math.cos(camPhi),
-        camRadius * Math.sin(camPhi) * Math.sin(camTheta)
+        camTarget.x + camRadius * Math.sin(camPhi) * Math.cos(camTheta),
+        camTarget.y + camRadius * Math.cos(camPhi),
+        camTarget.z + camRadius * Math.sin(camPhi) * Math.sin(camTheta)
       );
-      camera.lookAt(0, 0, 0);
+      camera.lookAt(camTarget);
     }
 
     renderer.domElement.addEventListener('pointerdown', e => {
@@ -1000,6 +1007,14 @@
       document.getElementById('hud-sub').textContent =
         `過線 (Fishing): ${curr.fishingCount} 顆 ｜ 加新珠: ${curr.addCount} 顆 ｜ 鍵盤 ← / → 控制`;
 
+      // 更新鏡頭旋轉中心：鎖定當前正在串的面中心，或切回結構整體中心
+      if (APP.pivotOnTarget) {
+        const fc = curr.faceCenter || curr.mid;
+        desiredTarget.set(fc[0], fc[1], fc[2]);
+      } else {
+        desiredTarget.set(0, 0, 0);
+      }
+
       if (triggerCam && APP.autoCamera && curr.faceCompleted) {
         const [nx, ny, nz] = curr.faceNormal;
         targetTheta = Math.atan2(nz, nx);
@@ -1166,6 +1181,15 @@
       e.target.className = APP.autoCamera
         ? 'px-3 py-1.5 rounded-lg bg-purple-500/20 text-purple-300 border border-purple-500/50 font-medium transition'
         : 'px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 transition';
+    });
+
+    document.getElementById('btn-pivot').addEventListener('click', (e) => {
+      APP.pivotOnTarget = !APP.pivotOnTarget;
+      e.target.textContent = APP.pivotOnTarget ? '旋轉中心：鎖定目標' : '旋轉中心：整體中心';
+      e.target.className = APP.pivotOnTarget
+        ? 'px-3 py-1.5 rounded-lg bg-indigo-500/20 text-indigo-300 border border-indigo-500/50 font-medium transition'
+        : 'px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 transition';
+      updateSceneMeshes(false);
     });
 
     document.getElementById('btn-toggle-sidebar').addEventListener('click', (e) => {
