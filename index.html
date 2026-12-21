@@ -102,6 +102,13 @@
             <span>自動修剪邊緣懸空斷鍵</span>
           </label>
         </div>
+        <div class="bg-slate-800/60 p-2.5 rounded-xl border border-slate-700/60 text-xs">
+          <label class="text-slate-400 block mb-1">串珠起始位置</label>
+          <select id="start-mode" class="w-full bg-slate-900 border border-slate-700 rounded-md px-2 py-1 text-slate-100 outline-none focus:border-amber-400">
+            <option value="edge" selected>從邊緣的 cage 開始 (外圍起手)</option>
+            <option value="center">從正中心開始 (由內向外)</option>
+          </select>
+        </div>
         <button id="btn-rebuild" class="w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm transition shadow-lg shadow-amber-500/20">
           重新計算結構與串珠路徑
         </button>
@@ -138,6 +145,11 @@
     <!-- Three.js Canvas 容器 -->
     <div id="canvas-container" class="w-full h-full"></div>
 
+    <!-- 右上角 ABC 晶軸方向羅盤 (隨鏡頭即時旋轉) -->
+    <div id="axes-gizmo" class="pointer-events-none fixed md:absolute top-3 right-3 z-10 w-24 h-24 md:w-28 md:h-28 rounded-2xl bg-slate-900/70 backdrop-blur-md border border-slate-700/70 shadow-xl flex items-center justify-center">
+      <canvas id="axes-canvas" class="w-full h-full"></canvas>
+    </div>
+
     <!-- 頂部 HUD 資訊列 -->
     <div class="pointer-events-none fixed md:absolute top-3 left-1/2 -translate-x-1/2 z-10 w-[92%] max-w-2xl">
       <div class="bg-slate-900/85 backdrop-blur-md border border-slate-700/80 rounded-2xl px-4 py-2.5 text-center shadow-xl">
@@ -164,6 +176,7 @@
           <button id="btn-bead-size" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 transition">珠子：標準示意</button>
           <button id="btn-faces" class="px-3 py-1.5 rounded-lg bg-teal-500/20 text-teal-300 border border-teal-500/50 font-medium transition">已完成面：開</button>
           <button id="btn-ghost" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 transition">參考骨架：開</button>
+          <button id="btn-axes" class="px-3 py-1.5 rounded-lg bg-sky-500/20 text-sky-300 border border-sky-500/50 font-medium transition">ABC 軸：開</button>
           <button id="btn-cam" class="px-3 py-1.5 rounded-lg bg-purple-500/20 text-purple-300 border border-purple-500/50 font-medium transition">鏡頭追蹤：開</button>
         </div>
       </div>
@@ -200,9 +213,11 @@
       model: null,          // 建構好的珠子、面、邊界資料
       currentStep: 1,
       scheme: 'ring',
+      startMode: 'edge',
       tangentMode: false,
       showFaces: true,
       showGhost: true,
+      showAxes: true,
       autoCamera: true,
       playTimer: null
     };
@@ -358,7 +373,7 @@
     // =========================================================================
     // 3. 拓撲建構、環偵測與金氏「逐面閉合」路徑演算法
     // =========================================================================
-    function buildBeadingModel(cifData, bounds, cutoff, doPrune) {
+    function buildBeadingModel(cifData, bounds, cutoff, doPrune, startMode = 'edge') {
       const { cell, unitAtoms } = cifData;
       const iaMin = Math.floor(bounds.aMin) - 1, iaMax = Math.ceil(bounds.aMax) + 1;
       const ibMin = Math.floor(bounds.bMin) - 1, ibMax = Math.ceil(bounds.bMax) + 1;
@@ -456,16 +471,33 @@
                 const center = [0, 0, 0];
                 pts.forEach(p => { center[0] += p[0]; center[1] += p[1]; center[2] += p[2]; });
                 center[0] /= len; center[1] /= len; center[2] /= len;
-                // 計算法向量 (前三點外積)
-                const v1 = [pts[1][0]-pts[0][0], pts[1][1]-pts[0][1], pts[1][2]-pts[0][2]];
-                const v2 = [pts[2][0]-pts[0][0], pts[2][1]-pts[0][1], pts[2][2]-pts[0][2]];
-                const norm = [
-                  v1[1]*v2[2] - v1[2]*v2[1],
-                  v1[2]*v2[0] - v1[0]*v2[2],
-                  v1[0]*v2[1] - v1[1]*v2[0]
-                ];
-                const nl = Math.hypot(...norm) || 1;
-                rings.push({ nodes: path, pts, edgeKeys: rEdges, size: len, center, normal: [norm[0]/nl, norm[1]/nl, norm[2]/nl] });
+                // 使用 Newell 法向量計算多邊形平均法向量，比僅用前三點更穩定
+                let nx = 0, ny = 0, nz = 0;
+                for (let k = 0; k < len; k++) {
+                  const p1 = pts[k], p2 = pts[(k + 1) % len];
+                  nx += (p1[1] - p2[1]) * (p1[2] + p2[2]);
+                  ny += (p1[2] - p2[2]) * (p1[0] + p2[0]);
+                  nz += (p1[0] - p2[0]) * (p1[1] + p2[1]);
+                }
+                const nl = Math.hypot(nx, ny, nz);
+                if (nl < 1e-4) continue;
+                const normal = [nx / nl, ny / nl, nz / nl];
+
+                // 平面性過濾：避免把正立方體或籠子內部的斜切/彎折偽環誤判為單一面
+                let maxPlaneDist = 0;
+                for (let k = 0; k < len; k++) {
+                  const d = Math.abs(
+                    (pts[k][0] - center[0]) * normal[0] +
+                    (pts[k][1] - center[1]) * normal[1] +
+                    (pts[k][2] - center[2]) * normal[2]
+                  );
+                  if (d > maxPlaneDist) maxPlaneDist = d;
+                }
+                // 4元環要求較嚴格共面，5/6元環允許沸石常見的輕微船型/椅型起伏
+                const maxAllowedDev = len === 4 ? cutoff * 0.22 : cutoff * 0.42;
+                if (maxPlaneDist > maxAllowedDev) continue;
+
+                rings.push({ nodes: path, pts, edgeKeys: rEdges, size: len, center, normal });
               }
             }
             continue;
@@ -534,8 +566,11 @@
         if (beadedSet.size === 0) {
           unvisited.forEach((r, idx) => {
             const b = unvisited[bestIdx];
-            const score = (r.size <= 5 ? 0 : 1000) + dist3(r.center, [0, 0, 0]);
-            const bScore = (b.size <= 5 ? 0 : 1000) + dist3(b.center, [0, 0, 0]);
+            const dR = dist3(r.center, [0, 0, 0]);
+            const dB = dist3(b.center, [0, 0, 0]);
+            // edge 模式：優先選離中心最遠的小環 (外圍 cage)；center 模式：優先選最靠近中心的小環
+            const score = (r.size <= 5 ? 0 : 1000) + (startMode === 'edge' ? -dR : dR);
+            const bScore = (b.size <= 5 ? 0 : 1000) + (startMode === 'edge' ? -dB : dB);
             if (score < bScore) bestIdx = idx;
           });
         } else {
@@ -543,11 +578,12 @@
           unvisited.forEach((r, idx) => {
             const shared = r.edgeKeys.filter(k => beadedSet.has(k)).length;
             const d = dist3(r.center, [0, 0, 0]);
+            const tieBreak = startMode === 'edge' ? -d : d;
             const better =
               shared > bestTuple[0] ||
               (shared === bestTuple[0] && r.size < bestTuple[1]) ||
-              (shared === bestTuple[0] && r.size === bestTuple[1] && d < bestTuple[2]);
-            if (better) { bestTuple = [shared, r.size, d]; bestIdx = idx; }
+              (shared === bestTuple[0] && r.size === bestTuple[1] && tieBreak < bestTuple[2]);
+            if (better) { bestTuple = [shared, r.size, tieBreak]; bestIdx = idx; }
           });
         }
         const ring = unvisited.splice(bestIdx, 1)[0];
@@ -614,7 +650,18 @@
       let maxR = 1;
       steps.forEach(s => { maxR = Math.max(maxR, Math.hypot(...s.mid)); });
 
-      return { steps, faces, tangentRadius, maxR };
+      // 計算實際晶胞 a, b, c 軸單位方向向量
+      const normVec = (v) => {
+        const l = Math.hypot(...v) || 1;
+        return [v[0] / l, v[1] / l, v[2] / l];
+      };
+      const cellAxes = {
+        a: normVec(fracToCart(1, 0, 0, cell)),
+        b: normVec(fracToCart(0, 1, 0, cell)),
+        c: normVec(fracToCart(0, 0, 1, cell))
+      };
+
+      return { steps, faces, tangentRadius, maxR, cellAxes };
     }
 
     // =========================================================================
@@ -644,6 +691,86 @@
     const groupFaces = new THREE.Group();
     const groupHighlight = new THREE.Group();
     scene.add(groupGhost, groupBeads, groupFaces, groupHighlight);
+
+    // 右上角 ABC 晶軸 2D 投影畫布 (隨主鏡頭旋轉，零額外 WebGL 負擔)
+    const axesGizmoEl = document.getElementById('axes-gizmo');
+    const axesCanvas = document.getElementById('axes-canvas');
+    const axesCtx = axesCanvas.getContext('2d');
+    const _qInv = new THREE.Quaternion();
+    const _tmpVec = new THREE.Vector3();
+
+    function drawAxesGizmo() {
+      axesGizmoEl.style.display = APP.showAxes ? 'flex' : 'none';
+      if (!APP.showAxes || !APP.model || !APP.model.cellAxes) return;
+
+      const dpr = window.devicePixelRatio || 1;
+      const w = axesCanvas.clientWidth || 100;
+      const h = axesCanvas.clientHeight || 100;
+      if (axesCanvas.width !== Math.round(w * dpr) || axesCanvas.height !== Math.round(h * dpr)) {
+        axesCanvas.width = Math.round(w * dpr);
+        axesCanvas.height = Math.round(h * dpr);
+      }
+
+      axesCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      axesCtx.clearRect(0, 0, w, h);
+
+      const cx = w / 2;
+      const cy = h / 2;
+      const len = Math.min(w, h) * 0.34;
+
+      // 將世界座標晶軸方向轉到目前鏡頭視角座標系
+      _qInv.copy(camera.quaternion).invert();
+      const { cellAxes } = APP.model;
+      const defs = [
+        { name: 'a', dir: cellAxes.a, color: '#f87171' },
+        { name: 'b', dir: cellAxes.b, color: '#4ade80' },
+        { name: 'c', dir: cellAxes.c, color: '#60a5fa' }
+      ].map(d => {
+        _tmpVec.set(d.dir[0], d.dir[1], d.dir[2]).normalize().applyQuaternion(_qInv);
+        return { name: d.name, color: d.color, x: _tmpVec.x, y: _tmpVec.y, z: _tmpVec.z };
+      });
+
+      // 依深度排序，確保靠近鏡頭的軸畫在最上層
+      defs.sort((u, v) => u.z - v.z);
+
+      // 繪製原點小圓點
+      axesCtx.beginPath();
+      axesCtx.arc(cx, cy, 3, 0, Math.PI * 2);
+      axesCtx.fillStyle = '#e2e8f0';
+      axesCtx.fill();
+
+      defs.forEach(d => {
+        const ex = cx + d.x * len;
+        const ey = cy - d.y * len;
+        const lx = cx + d.x * (len + 13);
+        const ly = cy - d.y * (len + 13);
+
+        // 軸線
+        axesCtx.beginPath();
+        axesCtx.moveTo(cx, cy);
+        axesCtx.lineTo(ex, ey);
+        axesCtx.strokeStyle = d.color;
+        axesCtx.lineWidth = 2.6;
+        axesCtx.lineCap = 'round';
+        axesCtx.stroke();
+
+        // 箭頭端點圓點
+        axesCtx.beginPath();
+        axesCtx.arc(ex, ey, 2.8, 0, Math.PI * 2);
+        axesCtx.fillStyle = d.color;
+        axesCtx.fill();
+
+        // 軸標籤文字
+        axesCtx.font = 'bold 13px Inter, sans-serif';
+        axesCtx.textAlign = 'center';
+        axesCtx.textBaseline = 'middle';
+        axesCtx.strokeStyle = 'rgba(11,14,20,0.9)';
+        axesCtx.lineWidth = 3;
+        axesCtx.strokeText(d.name, lx, ly);
+        axesCtx.fillStyle = d.color;
+        axesCtx.fillText(d.name, lx, ly);
+      });
+    }
 
     // 自訂簡易 Orbit Camera State
     let camTheta = 0.6, camPhi = 1.15, camRadius = 32;
@@ -691,6 +818,7 @@
     function animate() {
       requestAnimationFrame(animate);
       updateCameraPos();
+      drawAxesGizmo();
       renderer.render(scene, camera);
     }
 
@@ -856,6 +984,7 @@
 
       groupGhost.visible = APP.showGhost;
       groupFaces.visible = APP.showFaces;
+      axesGizmoEl.style.display = APP.showAxes ? 'flex' : 'none';
       faceMeshes.forEach(fm => {
         const done = n >= fm.userData.completeStep;
         fm.visible = done;
@@ -892,11 +1021,12 @@
         };
         const cutoff = parseFloat(document.getElementById('bond-cutoff').value) || 3.4;
         const doPrune = document.getElementById('chk-prune').checked;
+        APP.startMode = document.getElementById('start-mode').value;
 
-        APP.model = buildBeadingModel(APP.cifData, bounds, cutoff, doPrune);
+        APP.model = buildBeadingModel(APP.cifData, bounds, cutoff, doPrune, APP.startMode);
         renderColorPickers();
         rebuildThreeObjects();
-        showStatus(`已生成「${APP.cifData.name}」：共 ${APP.model.steps.length} 顆珠子、${APP.model.faces.length} 個閉合面。`);
+        showStatus(`已生成「${APP.cifData.name}」：共 ${APP.model.steps.length} 顆珠子、${APP.model.faces.length} 個有效平面環。`);
       } catch (err) {
         showStatus(`建構失敗：${err.message}`, true);
       }
@@ -941,6 +1071,7 @@
     });
 
     document.getElementById('btn-rebuild').addEventListener('click', rebuildFromUI);
+    document.getElementById('start-mode').addEventListener('change', rebuildFromUI);
     document.getElementById('scheme-select').addEventListener('change', (e) => {
       APP.scheme = e.target.value;
       renderColorPickers();
@@ -1017,6 +1148,15 @@
     document.getElementById('btn-ghost').addEventListener('click', (e) => {
       APP.showGhost = !APP.showGhost;
       e.target.textContent = APP.showGhost ? '參考骨架：開' : '參考骨架：關';
+      updateSceneMeshes(false);
+    });
+
+    document.getElementById('btn-axes').addEventListener('click', (e) => {
+      APP.showAxes = !APP.showAxes;
+      e.target.textContent = APP.showAxes ? 'ABC 軸：開' : 'ABC 軸：關';
+      e.target.className = APP.showAxes
+        ? 'px-3 py-1.5 rounded-lg bg-sky-500/20 text-sky-300 border border-sky-500/50 font-medium transition'
+        : 'px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 transition';
       updateSceneMeshes(false);
     });
 
