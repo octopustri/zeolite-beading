@@ -155,6 +155,7 @@
       <div class="bg-slate-900/85 backdrop-blur-md border border-slate-700/80 rounded-2xl px-4 py-2.5 text-center shadow-xl">
         <div id="hud-title" class="text-sm font-bold text-amber-400">準備就緒</div>
         <div id="hud-sub" class="text-xs text-slate-300 mt-0.5">拖曳旋轉 ｜ 滾輪縮放 ｜ 鍵盤 ← / → 逐顆控制</div>
+        <div id="hud-thread-alert" class="hidden mt-1.5 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-rose-500/20 border border-rose-400/60 text-rose-300 text-xs font-semibold"></div>
       </div>
     </div>
 
@@ -512,59 +513,94 @@
         }
       }
 
-      // 統計每條邊所屬的環大小
-      const edgeRingSizes = {};
-      edges.forEach(e => { edgeRingSizes[e.key] = new Set(); });
-      for (const r of rings) {
-        for (const ek of r.edgeKeys) {
-          if (edgeRingSizes[ek]) edgeRingSizes[ek].add(r.size);
+      // 過濾「複合偽環」：避免將兩個相鄰小環（如共點/橋接的兩個四邊形）拼成的 5/6 元外框誤判為單一面
+      const filteredRings = rings.filter(r => {
+        if (r.size <= 4) return true;
+        const rSet = new Set(r.nodes);
+        const rCenter = r.center;
+        const rNorm = r.normal;
+
+        // 檢查是否存在一顆環外頂點 w，同時連接該環上 2 個以上非相鄰頂點且靠近此環平面
+        for (let w = 0; w < nodes.length; w++) {
+          if (!nodes[w].active || rSet.has(w)) continue;
+          const pw = nodes[w].pos;
+          const planeDist = Math.abs(
+            (pw[0] - rCenter[0]) * rNorm[0] +
+            (pw[1] - rCenter[1]) * rNorm[1] +
+            (pw[2] - rCenter[2]) * rNorm[2]
+          );
+          if (planeDist > cutoff * 0.55) continue;
+
+          const hits = [];
+          for (let k = 0; k < r.size; k++) {
+            if (adj[w].has(r.nodes[k])) hits.push(k);
+          }
+          if (hits.length >= 2) {
+            // 若 w 連接的兩個頂點在環上的距離 >= 2（非相鄰），代表 w 將此大環分割成更小的環
+            for (let a = 0; a < hits.length; a++) {
+              for (let b = a + 1; b < hits.length; b++) {
+                const diff = Math.abs(hits[a] - hits[b]);
+                const cycDist = Math.min(diff, r.size - diff);
+                if (cycDist >= 2) return false;
+              }
+            }
+          }
         }
-      }
+        return true;
+      });
+      rings.length = 0;
+      rings.push(...filteredRings);
 
-      // 計算中心與每個邊的分類標籤
-      const allPos = nodes.filter(n => n.active).map(n => n.pos);
-      const globalCenter = [0, 0, 0];
-      allPos.forEach(p => { globalCenter[0] += p[0]; globalCenter[1] += p[1]; globalCenter[2] += p[2]; });
-      globalCenter[0] /= allPos.length; globalCenter[1] /= allPos.length; globalCenter[2] /= allPos.length;
-
-      const edgeMeta = {};
-      for (const e of edges) {
-        const p1 = nodes[e.u].pos, p2 = nodes[e.v].pos;
-        const mid = [(p1[0]+p2[0])/2 - globalCenter[0], (p1[1]+p2[1])/2 - globalCenter[1], (p1[2]+p2[2])/2 - globalCenter[2]];
-        const vec = [p2[0]-p1[0], p2[1]-p1[1], p2[2]-p1[2]];
-        const vl = Math.hypot(...vec) || 1;
-        const isVert = Math.abs(vec[2] / vl) > 0.65;
-
-        const rs = edgeRingSizes[e.key];
-        const in4 = rs.has(4), in5 = rs.has(5), in6 = rs.has(6);
-
-        const cRing = in4 ? 'r4' : (in5 ? 'r5' : (in6 ? 'r6' : 'big'));
-        const cBorder = (in4 && in6 && !in5) ? 'b46' : ((in4 && in5) ? 'b45' : ((in5 && in6) ? 'b56' : 'bother'));
-        const cAxis = isVert ? 'vz' : (in4 ? 'h4' : (in6 && !in5 ? 'h6' : 'diag'));
-
-        edgeMeta[e.key] = {
-          u: e.u, v: e.v,
-          p1: [p1[0]-globalCenter[0], p1[1]-globalCenter[1], p1[2]-globalCenter[2]],
-          p2: [p2[0]-globalCenter[0], p2[1]-globalCenter[1], p2[2]-globalCenter[2]],
-          mid,
-          cats: { ring: cRing, border: cBorder, axis: cAxis }
-        };
-      }
-
-      // 逐面閉合排序 (金氏風格)
+      // 統計每條邊所屬的環大小
+      // 逐面閉合排序 (金氏風格，優先維持線段連貫並標註換線)
       const unvisited = rings.map(r => ({
         ...r,
         center: [r.center[0]-globalCenter[0], r.center[1]-globalCenter[1], r.center[2]-globalCenter[2]],
         pts: r.pts.map(p => [p[0]-globalCenter[0], p[1]-globalCenter[1], p[2]-globalCenter[2]])
       }));
       const beadedSet = new Set();
+      const beadedAdj = new Map();
+      const addBeadedEdge = (u, v) => {
+        if (!beadedAdj.has(u)) beadedAdj.set(u, new Set());
+        if (!beadedAdj.has(v)) beadedAdj.set(v, new Set());
+        beadedAdj.get(u).add(v);
+        beadedAdj.get(v).add(u);
+      };
+      // 計算已串骨架上，從當前線頭到目標頂點的最短過線距離 (BFS)
+      const beadedGraphDist = (startNodes, targetNodes) => {
+        if (startNodes.length === 0) return 0;
+        const targetSet = new Set(targetNodes);
+        for (const s of startNodes) {
+          if (targetSet.has(s)) return 0;
+        }
+        const visited = new Set(startNodes);
+        const queue = startNodes.map(n => [n, 0]);
+        while (queue.length > 0) {
+          const [cur, d] = queue.shift();
+          if (d >= 4) continue;
+          const nbs = beadedAdj.get(cur);
+          if (!nbs) continue;
+          for (const nb of nbs) {
+            if (targetSet.has(nb)) return d + 1;
+            if (!visited.has(nb)) {
+              visited.add(nb);
+              queue.push([nb, d + 1]);
+            }
+          }
+        }
+        return Infinity;
+      };
+
       const steps = [];
       let faceCounter = 0;
+      let threadId = 1;
+      let lastNodes = [];
 
       const dist3 = (a, b) => Math.hypot(a[0]-b[0], a[1]-b[1], a[2]-b[2]);
 
       while (unvisited.length > 0) {
         let bestIdx = 0;
+        let bestDistToTip = 0;
         if (beadedSet.size === 0) {
           unvisited.forEach((r, idx) => {
             const b = unvisited[bestIdx];
@@ -576,53 +612,107 @@
             if (score < bScore) bestIdx = idx;
           });
         } else {
-          let bestTuple = [-1, 999, 1e9];
+          // 優先順位：1. 連貫性 (與當前線頭越近越優先) 2. 共享舊邊數越多越優先 3. 環越小越優先 4. 位置偏好
+          let bestRank = [999, -1, 999, 1e9];
           unvisited.forEach((r, idx) => {
             const shared = r.edgeKeys.filter(k => beadedSet.has(k)).length;
+            const gDist = beadedGraphDist(lastNodes, r.nodes);
+            const connBucket = gDist === 0 ? 0 : (gDist <= 3 ? gDist : 99);
             const d = dist3(r.center, [0, 0, 0]);
             const tieBreak = startMode === 'edge' ? -d : d;
             const better =
-              shared > bestTuple[0] ||
-              (shared === bestTuple[0] && r.size < bestTuple[1]) ||
-              (shared === bestTuple[0] && r.size === bestTuple[1] && tieBreak < bestTuple[2]);
-            if (better) { bestTuple = [shared, r.size, tieBreak]; bestIdx = idx; }
+              connBucket < bestRank[0] ||
+              (connBucket === bestRank[0] && shared > bestRank[1]) ||
+              (connBucket === bestRank[0] && shared === bestRank[1] && r.size < bestRank[2]) ||
+              (connBucket === bestRank[0] && shared === bestRank[1] && r.size === bestRank[2] && tieBreak < bestRank[3]);
+            if (better) {
+              bestRank = [connBucket, shared, r.size, tieBreak];
+              bestIdx = idx;
+              bestDistToTip = gDist;
+            }
           });
         }
+
         const ring = unvisited.splice(bestIdx, 1)[0];
-        const newKeys = ring.edgeKeys.filter(k => !beadedSet.has(k));
-        if (newKeys.length === 0) continue;
+        const rawNewKeys = ring.edgeKeys.filter(k => !beadedSet.has(k));
+        if (rawNewKeys.length === 0) continue;
+
+        // 依環上順序重排新邊，盡可能從靠近當前線頭的頂點起跑，確保單一環內連續走線
+        const newKeySet = new Set(rawNewKeys);
+        let orderedNewKeys = rawNewKeys;
+        const startPos = ring.edgeKeys.findIndex(k => {
+          if (!newKeySet.has(k)) return false;
+          const em = edgeMeta[k];
+          return lastNodes.includes(em.u) || lastNodes.includes(em.v);
+        });
+        if (startPos >= 0) {
+          orderedNewKeys = [];
+          for (let offset = 0; offset < ring.edgeKeys.length; offset++) {
+            const k = ring.edgeKeys[(startPos + offset) % ring.edgeKeys.length];
+            if (newKeySet.has(k)) orderedNewKeys.push(k);
+          }
+        }
+
+        // 若無法透過 3 條以內的舊邊過線抵達，則判定為「換線」
+        const isThreadBreak = steps.length > 0 && bestDistToTip > 3;
+        if (isThreadBreak) threadId++;
+
         faceCounter++;
-        const fishingCount = ring.edgeKeys.length - newKeys.length;
-        newKeys.forEach((ek, idx) => {
+        const fishingCount = ring.edgeKeys.length - orderedNewKeys.length;
+        orderedNewKeys.forEach((ek, idx) => {
           beadedSet.add(ek);
+          const em = edgeMeta[ek];
+          addBeadedEdge(em.u, em.v);
           steps.push({
             key: ek,
-            ...edgeMeta[ek],
+            ...em,
             faceId: faceCounter,
             faceSize: ring.size,
-            faceCompleted: idx === newKeys.length - 1,
+            faceCompleted: idx === orderedNewKeys.length - 1,
             faceCenter: ring.center,
             faceNormal: ring.normal,
             fishingCount,
-            addCount: newKeys.length
+            addCount: orderedNewKeys.length,
+            threadId,
+            threadBreak: idx === 0 && isThreadBreak
           });
+          lastNodes = [em.u, em.v];
         });
       }
 
-      // 補齊剩餘大環邊
-      const rem = edges.map(e => e.key).filter(k => !beadedSet.has(k));
-      for (const ek of rem) {
+      // 補齊剩餘大環邊 (優先接續當前線頭，不連通時標註換線)
+      let rem = edges.map(e => e.key).filter(k => !beadedSet.has(k));
+      while (rem.length > 0) {
+        let pickIdx = rem.findIndex(k => {
+          const em = edgeMeta[k];
+          return lastNodes.includes(em.u) || lastNodes.includes(em.v);
+        });
+        let isThreadBreak = false;
+        if (pickIdx < 0) {
+          pickIdx = 0;
+          const gDist = beadedGraphDist(lastNodes, [edgeMeta[rem[0]].u, edgeMeta[rem[0]].v]);
+          if (steps.length > 0 && gDist > 3) {
+            isThreadBreak = true;
+            threadId++;
+          }
+        }
+        const ek = rem.splice(pickIdx, 1)[0];
         faceCounter++;
         beadedSet.add(ek);
         const m = edgeMeta[ek];
+        addBeadedEdge(m.u, m.v);
         const nl = Math.hypot(...m.mid) || 1;
         steps.push({
           key: ek, ...m,
           faceId: faceCounter, faceSize: 12, faceCompleted: true,
           faceCenter: m.mid,
           faceNormal: [m.mid[0]/nl, m.mid[1]/nl, m.mid[2]/nl],
-          fishingCount: 1, addCount: 1
+          fishingCount: isThreadBreak ? 0 : 1,
+          addCount: 1,
+          threadId,
+          threadBreak: isThreadBreak
         });
+        lastNodes = [m.u, m.v];
       }
 
       // 建立 completedFaces 查詢
@@ -645,7 +735,8 @@
         for (const nb of adj[i]) inc.push(edgeMeta[edgeKey(i, nb)].mid);
         for (let a = 0; a < inc.length; a++) {
           for (let b = a + 1; b < inc.length; b++) adjDists.push(dist3(inc[a], inc[b]));
-        }
+      return { steps, faces, tangentRadius, maxR, cellAxes, threadCount: threadId };
+    }
       }
       adjDists.sort((a, b) => a - b);
       const tangentRadius = adjDists.length > 0 ? adjDists[Math.floor(adjDists.length * 0.2)] * 0.48 : 1.0;
@@ -1003,9 +1094,17 @@
       });
 
       document.getElementById('hud-title').textContent =
-        `第 ${n} / ${steps.length} 顆 ｜ 第 ${curr.faceId} 面 (${curr.faceSize} 元環)`;
+        `第 ${n} / ${steps.length} 顆 ｜ 第 ${curr.faceId} 面 (${curr.faceSize} 元環) ｜ 線段 #${curr.threadId}`;
       document.getElementById('hud-sub').textContent =
         `過線 (Fishing): ${curr.fishingCount} 顆 ｜ 加新珠: ${curr.addCount} 顆 ｜ 鍵盤 ← / → 控制`;
+
+      const alertEl = document.getElementById('hud-thread-alert');
+      if (curr.threadBreak) {
+        alertEl.textContent = `⚠ 此步驟需換線：開始新線段 #${curr.threadId}（無法由前一段直接過線）`;
+        alertEl.classList.remove('hidden');
+      } else {
+        alertEl.classList.add('hidden');
+      }
 
       // 更新鏡頭旋轉中心：鎖定當前正在串的面中心，或切回結構整體中心
       if (APP.pivotOnTarget) {
@@ -1041,7 +1140,7 @@
         APP.model = buildBeadingModel(APP.cifData, bounds, cutoff, doPrune, APP.startMode);
         renderColorPickers();
         rebuildThreeObjects();
-        showStatus(`已生成「${APP.cifData.name}」：共 ${APP.model.steps.length} 顆珠子、${APP.model.faces.length} 個有效平面環。`);
+        showStatus(`已生成「${APP.cifData.name}」：共 ${APP.model.steps.length} 顆珠子、${APP.model.faces.length} 個有效平面環、${APP.model.threadCount} 條線段。`);
       } catch (err) {
         showStatus(`建構失敗：${err.message}`, true);
       }
